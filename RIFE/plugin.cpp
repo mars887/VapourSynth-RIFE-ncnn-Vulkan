@@ -4,11 +4,13 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -48,6 +50,7 @@ struct MotionVectorPerfStats final {
     std::atomic<int64_t> flowPreprocRecordNs{ 0 };
     std::atomic<int64_t> flowInferenceRecordNs{ 0 };
     std::atomic<int64_t> flowOutputRecordNs{ 0 };
+    std::atomic<int64_t> flowRegridRecordNs{ 0 };
     std::atomic<int64_t> flowReduceRecordNs{ 0 };
     std::atomic<int64_t> flowVectorRecordNs{ 0 };
     std::atomic<int64_t> flowReadbackRecordNs{ 0 };
@@ -332,6 +335,7 @@ struct MotionVectorInternalGeometry final {
 
 struct ResolvedRIFEModel final {
     std::string modelPath;
+    std::string normalizedModelPath;
     int padding;
     bool rifeV2;
     bool rifeV4;
@@ -391,6 +395,7 @@ static void printMotionVectorPerfSummary(const MotionVectorPerfStats& stats, con
     const auto flowPreprocRecordNs = stats.flowPreprocRecordNs.load(std::memory_order_relaxed);
     const auto flowInferenceRecordNs = stats.flowInferenceRecordNs.load(std::memory_order_relaxed);
     const auto flowOutputRecordNs = stats.flowOutputRecordNs.load(std::memory_order_relaxed);
+    const auto flowRegridRecordNs = stats.flowRegridRecordNs.load(std::memory_order_relaxed);
     const auto flowReduceRecordNs = stats.flowReduceRecordNs.load(std::memory_order_relaxed);
     const auto flowVectorRecordNs = stats.flowVectorRecordNs.load(std::memory_order_relaxed);
     const auto flowReadbackRecordNs = stats.flowReadbackRecordNs.load(std::memory_order_relaxed);
@@ -442,6 +447,7 @@ static void printMotionVectorPerfSummary(const MotionVectorPerfStats& stats, con
               << " flow_preproc_record_ms=" << nsToMs(flowPreprocRecordNs)
               << " flow_inference_record_ms=" << nsToMs(flowInferenceRecordNs)
               << " flow_output_record_ms=" << nsToMs(flowOutputRecordNs)
+              << " flow_regrid_record_ms=" << nsToMs(flowRegridRecordNs)
               << " flow_reduce_record_ms=" << nsToMs(flowReduceRecordNs)
               << " flow_vector_record_ms=" << nsToMs(flowVectorRecordNs)
               << " flow_readback_record_ms=" << nsToMs(flowReadbackRecordNs) << '\n';
@@ -452,6 +458,7 @@ static void printMotionVectorPerfSummary(const MotionVectorPerfStats& stats, con
     std::cerr << "  flow_setup_avg_ms=" << (flowCalls > 0 ? nsToMs(flowSetupNs) / flowCalls : 0.0)
               << " flow_cpu_prep_avg_ms=" << (flowCalls > 0 ? nsToMs(flowCpuPrepNs) / flowCalls : 0.0)
               << " flow_record_avg_ms=" << (flowCalls > 0 ? nsToMs(flowCommandRecordNs) / flowCalls : 0.0)
+              << " flow_regrid_record_avg_ms=" << (flowCalls > 0 ? nsToMs(flowRegridRecordNs) / flowCalls : 0.0)
               << " flow_reduce_record_avg_ms=" << (flowCalls > 0 ? nsToMs(flowReduceRecordNs) / flowCalls : 0.0)
               << " flow_vector_record_avg_ms=" << (flowCalls > 0 ? nsToMs(flowVectorRecordNs) / flowCalls : 0.0)
               << " flow_readback_record_avg_ms=" << (flowCalls > 0 ? nsToMs(flowReadbackRecordNs) / flowCalls : 0.0)
@@ -520,6 +527,7 @@ static MotionVectorExportBackend parseMotionVectorExportBackend(const int value)
 
 static void printMotionVectorInvocation(const char* const functionName, const int gpuId, const int gpuThread,
                                         const int sharedFlowInFlight, const bool sharedLumaCache, const float flowScale,
+                                        const bool ensemble,
                                         const FlowResizeMode flowResizeMode, const MotionVectorExportBackend mvExportBackend,
                                         const bool sharedPackedCache, const int packedCacheMiB,
                                         const bool sadStats, const bool motionStats, const bool perfStats,
@@ -537,6 +545,7 @@ static void printMotionVectorInvocation(const char* const functionName, const in
             << " shared_packed_cache=" << sharedPackedCache
             << " packed_cache_mib=" << packedCacheMiB
             << " flow_scale=" << flowScale
+            << " ensemble=" << ensemble
             << " res_scale=" << resScale
             << " cpu_flow_resize=" << flowResizeModeName(flowResizeMode)
             << " gpu_mode=" << static_cast<int>(mvExportBackend)
@@ -1346,34 +1355,94 @@ static ResolvedRIFEModel resolveRIFEModel(std::string modelPath) {
     if (resolved.modelPath.empty())
         throw "model_path must be specified";
 
-    std::ifstream ifs{ resolved.modelPath + "/flownet.param" };
+#ifdef _WIN32
+    const auto wideSize = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, resolved.modelPath.c_str(), -1, nullptr, 0);
+    if (wideSize <= 0)
+        throw "model_path must be valid UTF-8";
+    std::wstring wideModelPath(static_cast<size_t>(wideSize), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, resolved.modelPath.c_str(), -1,
+                            wideModelPath.data(), wideSize) <= 0)
+        throw "model_path must be valid UTF-8";
+    wideModelPath.resize(static_cast<size_t>(wideSize - 1));
+    const std::filesystem::path filesystemModelPath{ wideModelPath };
+    const auto parameterPath = filesystemModelPath / L"flownet.param";
+    FILE* parameterFile = nullptr;
+    if (_wfopen_s(&parameterFile, parameterPath.c_str(), L"rb") != 0 || !parameterFile)
+        throw "failed to load model";
+    fclose(parameterFile);
+#else
+    const std::filesystem::path filesystemModelPath{ resolved.modelPath };
+    std::ifstream ifs{ filesystemModelPath / "flownet.param", std::ios::binary };
     if (!ifs.is_open())
         throw "failed to load model";
+#endif
 
-    if (resolved.modelPath.find("rife-v2") != std::string::npos)
+    resolved.normalizedModelPath = resolved.modelPath;
+    std::transform(resolved.normalizedModelPath.begin(), resolved.normalizedModelPath.end(),
+                   resolved.normalizedModelPath.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+
+    if (resolved.normalizedModelPath.find("rife-v2") != std::string::npos)
         resolved.rifeV2 = true;
-    else if (resolved.modelPath.find("rife-v3.9") != std::string::npos)
+    else if (resolved.normalizedModelPath.find("rife-v3.9") != std::string::npos)
         resolved.rifeV4 = true;
-    else if (resolved.modelPath.find("rife-v3") != std::string::npos)
+    else if (resolved.normalizedModelPath.find("rife-v3") != std::string::npos)
         resolved.rifeV2 = true;
-    else if (resolved.modelPath.find("rife-v4") != std::string::npos)
+    else if (resolved.normalizedModelPath.find("rife-v4") != std::string::npos)
         resolved.rifeV4 = true;
-    else if (resolved.modelPath.find("rife4") != std::string::npos)
+    else if (resolved.normalizedModelPath.find("rife4") != std::string::npos)
         resolved.rifeV4 = true;
 
-    if (resolved.modelPath.find("rife-v4.25") != std::string::npos)
+    if (resolved.normalizedModelPath.find("rife-v4.25") != std::string::npos)
         resolved.padding = 64;
-    if (resolved.modelPath.find("rife-v4.25-lite") != std::string::npos)
+    if (resolved.normalizedModelPath.find("rife-v4.25-lite") != std::string::npos)
         resolved.padding = 128;
-    if (resolved.modelPath.find("rife-v4.26") != std::string::npos)
+    if (resolved.normalizedModelPath.find("rife-v4.26") != std::string::npos)
         resolved.padding = 64;
     // This specific export trips ncnn Vulkan fp16 paths and loses the device during submit.
-    if (resolved.modelPath.find("rife-v4.9_ensembleFalse") != std::string::npos)
+    if (resolved.normalizedModelPath.find("rife-v4.9_ensemblefalse") != std::string::npos)
         resolved.disableVulkanFp16 = true;
-    else if (resolved.modelPath.find("rife") == std::string::npos)
+    else if (resolved.normalizedModelPath.find("rife") == std::string::npos)
         throw "unknown model dir type";
 
     return resolved;
+}
+
+static void warnIfEmbeddedEnsembleModel(const std::string& modelPath, bool ensemble,
+                                        VSCore* core, const VSAPI* vsapi) {
+    if (!ensemble)
+        return;
+
+    const auto end = modelPath.find_last_not_of("/\\");
+    if (end == std::string::npos)
+        return;
+    const auto separator = modelPath.find_last_of("/\\", end);
+    std::string modelDirectory = modelPath.substr(
+        separator == std::string::npos ? 0 : separator + 1,
+        end - (separator == std::string::npos ? 0 : separator + 1) + 1);
+    std::transform(modelDirectory.begin(), modelDirectory.end(), modelDirectory.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    if (modelDirectory.find("ensembletrue") == std::string::npos)
+        return;
+
+    static std::mutex warningMutex;
+    static std::unordered_map<std::string, bool> warnedPaths;
+    bool shouldWarn = false;
+    {
+        std::lock_guard<std::mutex> lock(warningMutex);
+        shouldWarn = warnedPaths.emplace(modelPath, true).second;
+    }
+    if (!shouldWarn)
+        return;
+
+    vsapi->logMessage(
+        mtWarning,
+        "RIFEMV: ensemble=true was requested for a model directory containing 'ensembleTrue'. "
+        "The model may already contain embedded ensemble processing; use ensemble=false to avoid applying it twice.",
+        core);
 }
 
 static bool isEarlyUnsupportedRIFEV4Model(const std::string& modelPath) {
@@ -1407,17 +1476,17 @@ static bool isEarlyUnsupportedRIFEV4Model(const std::string& modelPath) {
 }
 
 static bool supportsMotionVectorExport(const ResolvedRIFEModel& resolvedModel) {
-    if (resolvedModel.modelPath.find("rife-v3.1") != std::string::npos)
+    if (resolvedModel.normalizedModelPath.find("rife-v3.1") != std::string::npos)
         return true;
-    if (resolvedModel.modelPath.find("rife-v3.9") != std::string::npos)
+    if (resolvedModel.normalizedModelPath.find("rife-v3.9") != std::string::npos)
         return true;
 
-    const auto isV4FamilyPath = resolvedModel.modelPath.find("rife-v4") != std::string::npos ||
-                                resolvedModel.modelPath.find("rife4") != std::string::npos;
+    const auto isV4FamilyPath = resolvedModel.normalizedModelPath.find("rife-v4") != std::string::npos ||
+                                resolvedModel.normalizedModelPath.find("rife4") != std::string::npos;
     if (!isV4FamilyPath)
         return false;
 
-    return !isEarlyUnsupportedRIFEV4Model(resolvedModel.modelPath);
+    return !isEarlyUnsupportedRIFEV4Model(resolvedModel.normalizedModelPath);
 }
 
 static void validateAndNormalizeFlowScale(float& flowScale) {
@@ -1505,13 +1574,20 @@ static void validateGpuFullMotionVectorBackend(const MotionVectorConfig& config)
 
 static void loadRIFEModel(RIFE& rife, const std::string& modelPath) {
 #ifdef _WIN32
-    const auto bufferSize = MultiByteToWideChar(CP_UTF8, 0, modelPath.c_str(), -1, nullptr, 0);
-    std::vector<wchar_t> wbuffer(bufferSize);
-    MultiByteToWideChar(CP_UTF8, 0, modelPath.c_str(), -1, wbuffer.data(), bufferSize);
-    rife.load(wbuffer.data());
+    const auto wideSize = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, modelPath.c_str(), -1, nullptr, 0);
+    if (wideSize <= 0)
+        throw "model_path must be valid UTF-8";
+    std::wstring wideModelPath(static_cast<size_t>(wideSize), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, modelPath.c_str(), -1,
+                            wideModelPath.data(), wideSize) <= 0)
+        throw "model_path must be valid UTF-8";
+    wideModelPath.resize(static_cast<size_t>(wideSize - 1));
+    const auto status = rife.load(wideModelPath);
 #else
-    rife.load(modelPath);
+    const auto status = rife.load(modelPath);
 #endif
+    if (status != 0)
+        throw "failed to initialize RIFE model or Vulkan pipelines";
 }
 
 struct MotionVectorInferenceClip final {
@@ -1817,19 +1893,28 @@ static float reduceBlockFlow(const float* flowPlane, const int width, const int 
         const auto sampleY = clampPixel(blockY + ctx.internalBlockSizeY / 2, height);
         const auto sampleX = clampPixel(blockX + ctx.internalBlockSizeX / 2, width);
 
-        return flowPlane[sampleY * width + sampleX];
+        const auto value = flowPlane[sampleY * width + sampleX];
+        return std::isfinite(value) ? value : std::numeric_limits<float>::quiet_NaN();
     }
 
     double sum{};
+    int validSamples{};
+    const auto sampleCount = ctx.internalBlockSizeX * ctx.internalBlockSizeY;
     for (auto y = 0; y < ctx.internalBlockSizeY; y++) {
         const auto sampleY = clampPixel(blockY + y, height);
         for (auto x = 0; x < ctx.internalBlockSizeX; x++) {
             const auto sampleX = clampPixel(blockX + x, width);
-            sum += flowPlane[sampleY * width + sampleX];
+            const auto value = flowPlane[sampleY * width + sampleX];
+            if (std::isfinite(value)) {
+                sum += value;
+                validSamples++;
+            }
         }
     }
 
-    return static_cast<float>(sum / static_cast<double>(ctx.internalBlockSizeX * ctx.internalBlockSizeY));
+    if (validSamples * 2 < sampleCount)
+        return std::numeric_limits<float>::quiet_NaN();
+    return static_cast<float>(sum / static_cast<double>(validSamples));
 }
 
 struct SADContext final {
@@ -2271,8 +2356,13 @@ static void buildMVToolsVectorBlob(const VSFrame* current, const VSFrame* refere
             const auto flowX = reduceBlockFlow(flowXPlane, flowWidth, flowHeight, internalBlockX, internalBlockY, ctx);
             const auto flowY = reduceBlockFlow(flowYPlane, flowWidth, flowHeight, internalBlockX, internalBlockY, ctx);
 
-            vector.x = static_cast<int>(std::lround(-2.0f * flowX * ctx.motionScaleX * ctx.pel));
-            vector.y = static_cast<int>(std::lround(-2.0f * flowY * ctx.motionScaleY * ctx.pel));
+            if (!std::isfinite(flowX) || !std::isfinite(flowY)) {
+                vector = { 0, 0, ctx.invalidSad };
+                continue;
+            }
+
+            vector.x = static_cast<int>(std::lround(flowX * ctx.motionScaleX * ctx.pel));
+            vector.y = static_cast<int>(std::lround(flowY * ctx.motionScaleY * ctx.pel));
             vector.x = clampMotionVectorComponent(vector.x, ctx.pel, blockX, ctx.blockSizeX, width, ctx.hPadding);
             vector.y = clampMotionVectorComponent(vector.y, ctx.pel, blockY, ctx.blockSizeY, height, ctx.vPadding);
             const auto pixelDx = static_cast<int>(std::lround(static_cast<double>(vector.x) / ctx.pel));
@@ -2419,23 +2509,31 @@ static void buildMotionVectorBlobsFromConfig(const VSFrame* current, const VSFra
 
             const auto backwardFlowX = reduceBlockFlow(backwardFlowXPlane, flowWidth, flowHeight, internalBlockX, internalBlockY, backwardCtx);
             const auto backwardFlowY = reduceBlockFlow(backwardFlowYPlane, flowWidth, flowHeight, internalBlockX, internalBlockY, backwardCtx);
-            backwardVector.x = static_cast<int>(std::lround(-2.0f * backwardFlowX * backwardCtx.motionScaleX * backwardCtx.pel));
-            backwardVector.y = static_cast<int>(std::lround(-2.0f * backwardFlowY * backwardCtx.motionScaleY * backwardCtx.pel));
+            if (!std::isfinite(backwardFlowX) || !std::isfinite(backwardFlowY)) {
+                backwardVector = { 0, 0, backwardCtx.invalidSad };
+            } else {
+            backwardVector.x = static_cast<int>(std::lround(backwardFlowX * backwardCtx.motionScaleX * backwardCtx.pel));
+            backwardVector.y = static_cast<int>(std::lround(backwardFlowY * backwardCtx.motionScaleY * backwardCtx.pel));
             backwardVector.x = clampMotionVectorComponent(backwardVector.x, backwardCtx.pel, blockX, backwardCtx.blockSizeX, width, backwardCtx.hPadding);
             backwardVector.y = clampMotionVectorComponent(backwardVector.y, backwardCtx.pel, blockY, backwardCtx.blockSizeY, height, backwardCtx.vPadding);
             const auto backwardPixelDx = static_cast<int>(std::lround(static_cast<double>(backwardVector.x) / backwardCtx.pel));
             const auto backwardPixelDy = static_cast<int>(std::lround(static_cast<double>(backwardVector.y) / backwardCtx.pel));
             backwardVector.sad = computeBlockSAD(backwardSadContext, backwardPixelDx, backwardPixelDy, blockX, blockY);
+            }
 
             const auto forwardFlowX = reduceBlockFlow(forwardFlowXPlane, flowWidth, flowHeight, internalBlockX, internalBlockY, forwardCtx);
             const auto forwardFlowY = reduceBlockFlow(forwardFlowYPlane, flowWidth, flowHeight, internalBlockX, internalBlockY, forwardCtx);
-            forwardVector.x = static_cast<int>(std::lround(-2.0f * forwardFlowX * forwardCtx.motionScaleX * forwardCtx.pel));
-            forwardVector.y = static_cast<int>(std::lround(-2.0f * forwardFlowY * forwardCtx.motionScaleY * forwardCtx.pel));
+            if (!std::isfinite(forwardFlowX) || !std::isfinite(forwardFlowY)) {
+                forwardVector = { 0, 0, forwardCtx.invalidSad };
+            } else {
+            forwardVector.x = static_cast<int>(std::lround(forwardFlowX * forwardCtx.motionScaleX * forwardCtx.pel));
+            forwardVector.y = static_cast<int>(std::lround(forwardFlowY * forwardCtx.motionScaleY * forwardCtx.pel));
             forwardVector.x = clampMotionVectorComponent(forwardVector.x, forwardCtx.pel, blockX, forwardCtx.blockSizeX, width, forwardCtx.hPadding);
             forwardVector.y = clampMotionVectorComponent(forwardVector.y, forwardCtx.pel, blockY, forwardCtx.blockSizeY, height, forwardCtx.vPadding);
             const auto forwardPixelDx = static_cast<int>(std::lround(static_cast<double>(forwardVector.x) / forwardCtx.pel));
             const auto forwardPixelDy = static_cast<int>(std::lround(static_cast<double>(forwardVector.y) / forwardCtx.pel));
             forwardVector.sad = computeBlockSAD(forwardSadContext, forwardPixelDx, forwardPixelDy, blockX, blockY);
+            }
         }
     }
 
@@ -2487,21 +2585,29 @@ static void buildMotionVectorBlobsFromReducedFlow(const VSFrame* current, const 
             auto& backwardVector = backwardVectors[vectorIndex];
             auto& forwardVector = forwardVectors[vectorIndex];
 
-            backwardVector.x = static_cast<int>(std::lround(-2.0f * reduced.backwardX * backwardCtx.motionScaleX * backwardCtx.pel));
-            backwardVector.y = static_cast<int>(std::lround(-2.0f * reduced.backwardY * backwardCtx.motionScaleY * backwardCtx.pel));
+            if (!std::isfinite(reduced.backwardX) || !std::isfinite(reduced.backwardY)) {
+                backwardVector = { 0, 0, backwardCtx.invalidSad };
+            } else {
+            backwardVector.x = static_cast<int>(std::lround(reduced.backwardX * backwardCtx.motionScaleX * backwardCtx.pel));
+            backwardVector.y = static_cast<int>(std::lround(reduced.backwardY * backwardCtx.motionScaleY * backwardCtx.pel));
             backwardVector.x = clampMotionVectorComponent(backwardVector.x, backwardCtx.pel, blockX, backwardCtx.blockSizeX, width, backwardCtx.hPadding);
             backwardVector.y = clampMotionVectorComponent(backwardVector.y, backwardCtx.pel, blockY, backwardCtx.blockSizeY, height, backwardCtx.vPadding);
             const auto backwardPixelDx = static_cast<int>(std::lround(static_cast<double>(backwardVector.x) / backwardCtx.pel));
             const auto backwardPixelDy = static_cast<int>(std::lround(static_cast<double>(backwardVector.y) / backwardCtx.pel));
             backwardVector.sad = computeBlockSAD(backwardSadContext, backwardPixelDx, backwardPixelDy, blockX, blockY);
+            }
 
-            forwardVector.x = static_cast<int>(std::lround(-2.0f * reduced.forwardX * forwardCtx.motionScaleX * forwardCtx.pel));
-            forwardVector.y = static_cast<int>(std::lround(-2.0f * reduced.forwardY * forwardCtx.motionScaleY * forwardCtx.pel));
+            if (!std::isfinite(reduced.forwardX) || !std::isfinite(reduced.forwardY)) {
+                forwardVector = { 0, 0, forwardCtx.invalidSad };
+            } else {
+            forwardVector.x = static_cast<int>(std::lround(reduced.forwardX * forwardCtx.motionScaleX * forwardCtx.pel));
+            forwardVector.y = static_cast<int>(std::lround(reduced.forwardY * forwardCtx.motionScaleY * forwardCtx.pel));
             forwardVector.x = clampMotionVectorComponent(forwardVector.x, forwardCtx.pel, blockX, forwardCtx.blockSizeX, width, forwardCtx.hPadding);
             forwardVector.y = clampMotionVectorComponent(forwardVector.y, forwardCtx.pel, blockY, forwardCtx.blockSizeY, height, forwardCtx.vPadding);
             const auto forwardPixelDx = static_cast<int>(std::lround(static_cast<double>(forwardVector.x) / forwardCtx.pel));
             const auto forwardPixelDy = static_cast<int>(std::lround(static_cast<double>(forwardVector.y) / forwardCtx.pel));
             forwardVector.sad = computeBlockSAD(forwardSadContext, forwardPixelDx, forwardPixelDy, blockX, blockY);
+            }
         }
     }
 
@@ -2556,9 +2662,11 @@ static std::vector<char> buildInvalidMotionVectorBlob(const MotionVectorConfig& 
     return blob;
 }
 
-static float sampleBilinearPlane(const float* data, const int width, const int height, float x, float y) noexcept {
-    x = std::clamp(x, 0.0f, static_cast<float>(width - 1));
-    y = std::clamp(y, 0.0f, static_cast<float>(height - 1));
+static bool sampleBilinearPlane(const float* data, const int width, const int height,
+                                const float x, const float y, float& value) noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0f || y < 0.0f ||
+        x > static_cast<float>(width - 1) || y > static_cast<float>(height - 1))
+        return false;
 
     const auto x0 = static_cast<int>(std::floor(x));
     const auto y0 = static_cast<int>(std::floor(y));
@@ -2568,10 +2676,18 @@ static float sampleBilinearPlane(const float* data, const int width, const int h
     const auto beta = y - y0;
     const auto row0 = static_cast<size_t>(y0) * width;
     const auto row1 = static_cast<size_t>(y1) * width;
-    const auto top = data[row0 + x0] * (1.0f - alpha) + data[row0 + x1] * alpha;
-    const auto bottom = data[row1 + x0] * (1.0f - alpha) + data[row1 + x1] * alpha;
+    const auto v00 = data[row0 + x0];
+    const auto v10 = data[row0 + x1];
+    const auto v01 = data[row1 + x0];
+    const auto v11 = data[row1 + x1];
+    if (!std::isfinite(v00) || !std::isfinite(v10) || !std::isfinite(v01) || !std::isfinite(v11))
+        return false;
 
-    return top * (1.0f - beta) + bottom * beta;
+    const auto top = v00 * (1.0f - alpha) + v10 * alpha;
+    const auto bottom = v01 * (1.0f - alpha) + v11 * alpha;
+
+    value = top * (1.0f - beta) + bottom * beta;
+    return std::isfinite(value);
 }
 
 static void buildDisplacementFromFlow(const float* flow, const int width, const int height,
@@ -2580,8 +2696,8 @@ static void buildDisplacementFromFlow(const float* flow, const int width, const 
     displacement.resize(planeSize * 2);
 
     for (size_t i = 0; i < planeSize; i++) {
-        displacement[i] = -2.0f * flow[(static_cast<size_t>(channelOffset) + 0) * planeSize + i];
-        displacement[planeSize + i] = -2.0f * flow[(static_cast<size_t>(channelOffset) + 1) * planeSize + i];
+        displacement[i] = flow[(static_cast<size_t>(channelOffset) + 0) * planeSize + i];
+        displacement[planeSize + i] = flow[(static_cast<size_t>(channelOffset) + 1) * planeSize + i];
     }
 }
 
@@ -2616,10 +2732,20 @@ static void composeDisplacementSequence(const std::vector<const float*>& displac
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                 const auto index = static_cast<size_t>(y) * width + x;
+                if (!std::isfinite(composedX[index]) || !std::isfinite(composedY[index]))
+                    continue;
                 const auto sampleX = static_cast<float>(x) + composedX[index];
                 const auto sampleY = static_cast<float>(y) + composedY[index];
-                composedX[index] += sampleBilinearPlane(displacementXs[sequenceIndex], width, height, sampleX, sampleY);
-                composedY[index] += sampleBilinearPlane(displacementYs[sequenceIndex], width, height, sampleX, sampleY);
+                float nextX{};
+                float nextY{};
+                if (!sampleBilinearPlane(displacementXs[sequenceIndex], width, height, sampleX, sampleY, nextX) ||
+                    !sampleBilinearPlane(displacementYs[sequenceIndex], width, height, sampleX, sampleY, nextY)) {
+                    composedX[index] = std::numeric_limits<float>::quiet_NaN();
+                    composedY[index] = std::numeric_limits<float>::quiet_NaN();
+                    continue;
+                }
+                composedX[index] += nextX;
+                composedY[index] += nextY;
             }
         }
     }
@@ -2684,6 +2810,11 @@ static void buildMotionVectorBlobFromDisplacement(const VSFrame* current, const 
             auto& vector = vectors[static_cast<size_t>(by) * ctx.blkX + bx];
             const auto pixelDx = reduceBlockFlow(displacementX, displacementWidth, displacementHeight, internalBlockX, internalBlockY, ctx) * ctx.motionScaleX;
             const auto pixelDy = reduceBlockFlow(displacementY, displacementWidth, displacementHeight, internalBlockX, internalBlockY, ctx) * ctx.motionScaleY;
+
+            if (!std::isfinite(pixelDx) || !std::isfinite(pixelDy)) {
+                vector = { 0, 0, ctx.invalidSad };
+                continue;
+            }
 
             vector.x = static_cast<int>(std::lround(pixelDx * ctx.pel));
             vector.y = static_cast<int>(std::lround(pixelDy * ctx.pel));
@@ -2834,6 +2965,7 @@ static const VSFrame* VS_CC rifeMVPairGetFrame(int n, int activationReason, void
                 accumulatePerfStat(d->perf->flowPreprocRecordNs, flowPerf.preprocRecordNs);
                 accumulatePerfStat(d->perf->flowInferenceRecordNs, flowPerf.inferenceRecordNs);
                 accumulatePerfStat(d->perf->flowOutputRecordNs, flowPerf.outputRecordNs);
+                accumulatePerfStat(d->perf->flowRegridRecordNs, flowPerf.flowRegridRecordNs);
                 accumulatePerfStat(d->perf->flowReduceRecordNs, flowPerf.flowReduceRecordNs);
                 accumulatePerfStat(d->perf->flowVectorRecordNs, flowPerf.flowVectorRecordNs);
                 accumulatePerfStat(d->perf->flowReadbackRecordNs, flowPerf.readbackRecordNs);
@@ -3050,6 +3182,7 @@ static const VSFrame* VS_CC rifeMVApproxPairGetFrame(int n, int activationReason
                 accumulatePerfStat(d->perf->flowPreprocRecordNs, flowPerf.preprocRecordNs);
                 accumulatePerfStat(d->perf->flowInferenceRecordNs, flowPerf.inferenceRecordNs);
                 accumulatePerfStat(d->perf->flowOutputRecordNs, flowPerf.outputRecordNs);
+                accumulatePerfStat(d->perf->flowRegridRecordNs, flowPerf.flowRegridRecordNs);
                 accumulatePerfStat(d->perf->flowReduceRecordNs, flowPerf.flowReduceRecordNs);
                 accumulatePerfStat(d->perf->flowVectorRecordNs, flowPerf.flowVectorRecordNs);
                 accumulatePerfStat(d->perf->flowReadbackRecordNs, flowPerf.readbackRecordNs);
@@ -3350,6 +3483,10 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         auto flowScale{ static_cast<float>(vsapi->mapGetFloat(in, "flow_scale", 0, &err)) };
         if (err)
             flowScale = 1.f;
+        const auto ensembleValue = vsapi->mapGetInt(in, "ensemble", 0, &err);
+        if (!err && ensembleValue != 0 && ensembleValue != 1)
+            throw "ensemble must be 0 or 1";
+        const auto ensemble = err ? false : ensembleValue != 0;
         auto resScale{ static_cast<float>(vsapi->mapGetFloat(in, "res_scale", 0, &err)) };
         if (err)
             resScale = 1.f;
@@ -3428,7 +3565,9 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         validateAbsSADClipRange(mvAbsSADClipRange);
 
         const auto resolvedModel = resolveRIFEModel(modelPath);
-        if (isEarlyUnsupportedRIFEV4Model(resolvedModel.modelPath))
+        if (ensemble && !resolvedModel.rifeV4)
+            throw "ensemble is currently supported only for RIFE v4 models";
+        if (isEarlyUnsupportedRIFEV4Model(resolvedModel.normalizedModelPath))
             throw RIFEMVUnsupportedEarlyV4Error;
 
         if (!supportsMotionVectorExport(resolvedModel))
@@ -3482,7 +3621,7 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
                                   mvBits, mvHPadding, mvVPadding, mvBlockReduce);
         if (pairData->mvExportBackend == MotionVectorExportBackend::GpuFull)
             validateGpuFullMotionVectorBackend(pairData->mvConfig);
-        printMotionVectorInvocation("RIFEMV", gpuId, gpuThread, sharedFlowInFlight, sharedLumaCacheEnabled, flowScale, flowResizeMode,
+        printMotionVectorInvocation("RIFEMV", gpuId, gpuThread, sharedFlowInFlight, sharedLumaCacheEnabled, flowScale, ensemble, flowResizeMode,
                                     pairData->mvExportBackend, sharedPackedCacheEnabled, packedCacheMiB, mvSadStats, mvMotionStats, perfStats,
                                     pairData->mvConfig, resScale, inferenceWidth, inferenceHeight,
                                     mvAbsSADClipRange, mvRenderSadMask, matrixIn, rangeIn, true);
@@ -3532,8 +3671,9 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         }
         pairData->rife = std::make_unique<RIFE>(gpuId, flowScale, 1, resolvedModel.rifeV2, resolvedModel.rifeV4,
                                                 resolvedModel.padding, flowResizeMode, resolvedModel.disableVulkanFp16,
-                                                pairData->mvExportBackend == MotionVectorExportBackend::GpuFull);
+                                                pairData->mvExportBackend == MotionVectorExportBackend::GpuFull, ensemble);
         loadRIFEModel(*pairData->rife, resolvedModel.modelPath);
+        warnIfEmbeddedEnsembleModel(resolvedModel.modelPath, ensemble, core, vsapi);
     } catch (const std::exception& error) {
         vsapi->mapSetError(out, ("RIFEMV: "s + error.what()).c_str());
         vsapi->freeNode(pairData->node);
@@ -3677,6 +3817,10 @@ static void rifeMVApproxCreateImpl(const VSMap* in, VSMap* out, VSCore* core, co
         auto flowScale{ static_cast<float>(vsapi->mapGetFloat(in, "flow_scale", 0, &err)) };
         if (err)
             flowScale = 1.f;
+        const auto ensembleValue = vsapi->mapGetInt(in, "ensemble", 0, &err);
+        if (!err && ensembleValue != 0 && ensembleValue != 1)
+            throw "ensemble must be 0 or 1";
+        const auto ensemble = err ? false : ensembleValue != 0;
         auto resScale{ static_cast<float>(vsapi->mapGetFloat(in, "res_scale", 0, &err)) };
         if (err)
             resScale = 1.f;
@@ -3746,7 +3890,9 @@ static void rifeMVApproxCreateImpl(const VSMap* in, VSMap* out, VSCore* core, co
         validateAbsSADClipRange(mvAbsSADClipRange);
 
         const auto resolvedModel = resolveRIFEModel(modelPath);
-        if (isEarlyUnsupportedRIFEV4Model(resolvedModel.modelPath))
+        if (ensemble && !resolvedModel.rifeV4)
+            throw "ensemble is currently supported only for RIFE v4 models";
+        if (isEarlyUnsupportedRIFEV4Model(resolvedModel.normalizedModelPath))
             throw RIFEMVUnsupportedEarlyV4Error;
 
         if (!supportsMotionVectorExport(resolvedModel))
@@ -3802,7 +3948,7 @@ static void rifeMVApproxCreateImpl(const VSMap* in, VSMap* out, VSCore* core, co
                                                             mvOverlapX, mvOverlapY, mvPel, delta,
                                                             mvBits, mvHPadding, mvVPadding, mvBlockReduce);
         }
-        printMotionVectorInvocation(functionName, gpuId, gpuThread, sharedFlowInFlight, sharedLumaCacheEnabled, flowScale, flowResizeMode,
+        printMotionVectorInvocation(functionName, gpuId, gpuThread, sharedFlowInFlight, sharedLumaCacheEnabled, flowScale, ensemble, flowResizeMode,
                                     MotionVectorExportBackend::Cpu, sharedPackedCacheEnabled, packedCacheMiB, mvSadStats, mvMotionStats, perfStats,
                                     pairData->mvConfig, resScale, inferenceWidth, inferenceHeight,
                                     mvAbsSADClipRange, mvRenderSadMask, matrixIn, rangeIn, false);
@@ -3852,8 +3998,9 @@ static void rifeMVApproxCreateImpl(const VSMap* in, VSMap* out, VSCore* core, co
             pairData->perfLabel = std::string(functionName);
         }
         pairData->rife = std::make_unique<RIFE>(gpuId, flowScale, 1, resolvedModel.rifeV2, resolvedModel.rifeV4,
-                                                resolvedModel.padding, flowResizeMode, resolvedModel.disableVulkanFp16);
+                                                resolvedModel.padding, flowResizeMode, resolvedModel.disableVulkanFp16, false, ensemble);
         loadRIFEModel(*pairData->rife, resolvedModel.modelPath);
+        warnIfEmbeddedEnsembleModel(resolvedModel.modelPath, ensemble, core, vsapi);
     } catch (const std::exception& error) {
         vsapi->mapSetError(out, (std::string(functionName) + ": " + error.what()).c_str());
         vsapi->freeNode(pairData->node);
@@ -3967,7 +4114,7 @@ static void VS_CC rifeMVApprox3Create(const VSMap* in, VSMap* out, [[maybe_unuse
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
     vspapi->configPlugin("com.nmkd.rmv", "rmv", "RIFE motion-vector export plugin for MVTools workflows",
-                         VS_MAKE_VERSION(9, 0), VAPOURSYNTH_API_VERSION, 0, plugin);
+                         VS_MAKE_VERSION(9, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
 
     vspapi->registerFunction("RIFEMV",
                              "clip:vnode;"
@@ -3999,7 +4146,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                              "hpad:int:opt;"
                              "vpad:int:opt;"
                              "block_reduce:int:opt;"
-                             "chroma:int:opt;",
+                             "chroma:int:opt;"
+                             "ensemble:int:opt;",
                              "clip:vnode[];",
                              rifeMVCreate, nullptr, plugin);
 
@@ -4031,7 +4179,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                              "hpad:int:opt;"
                              "vpad:int:opt;"
                              "block_reduce:int:opt;"
-                             "chroma:int:opt;",
+                             "chroma:int:opt;"
+                             "ensemble:int:opt;",
                              "clip:vnode[];",
                              rifeMVApprox2Create, nullptr, plugin);
 
@@ -4063,7 +4212,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                              "hpad:int:opt;"
                              "vpad:int:opt;"
                              "block_reduce:int:opt;"
-                             "chroma:int:opt;",
+                             "chroma:int:opt;"
+                             "ensemble:int:opt;",
                              "clip:vnode[];",
                              rifeMVApprox3Create, nullptr, plugin);
 }

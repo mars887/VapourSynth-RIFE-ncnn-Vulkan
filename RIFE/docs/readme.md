@@ -42,6 +42,15 @@ Interpolation is no longer part of this fork. Use the unmodified upstream RIFE p
   `flow_scale` replaces the `uhd` bool parameter used in the original plugin. To match the old behavior, use `0.5` for `uhd=True` or `1.0` (default) for `uhd=False`.
   Accepted values are restricted to: `0.25`, `0.5`, `1.0`, `2.0`, `4.0`.
 
+- `ensemble`
+  Enables temporal ensemble for RIFE v4 models.
+  Default: `False`.
+  If the final model-directory name contains `ensembleTrue` (case-insensitive), enabling this option prints a warning because the model may already have ensemble processing embedded.
+  The plugin runs both frame orders, aligns the reverse result by swapping the backward/forward channel pairs, and averages the float flow on Vulkan before resize, block reduction, MVTools quantization, and SAD calculation.
+  This avoids averaging already-rounded integer vectors and does not require a Python `ModifyFrame` callback.
+  `RIFEMVApprox2` and `RIFEMVApprox3` apply ensemble to each adjacent flow before displacement composition.
+  Enabling it approximately doubles inference work and is rejected for non-v4 models.
+
 - `res_scale`
   Motion-vector clip-resize factor applied before RIFE flow inference.
   Default: `1.0`.
@@ -174,7 +183,7 @@ Interpolation is no longer part of this fork. Use the unmodified upstream RIFE p
 ### Signature
 
 ```python
-mvbw, mvfw = core.rmv.RIFEMV(clip, model_path=..., gpu_id=default_gpu, gpu_thread=2, shared_flow_inflight=None, shared_luma_cache=True, shared_packed_cache=True, packed_cache_mib=256, flow_scale=1.0, res_scale=1.0, cpu_flow_resize=None, gpu_mode=0, perf_stats=False, blksize_x=16, blksize_y=None, overlap_x=None, overlap_y=None, pel=1, delta=1, bits=8, abs_sad_clip_range=0, render_sad_mask=True, sad_stats=False, motion_stats=False, matrix_in_s="709", range_in_s="full", hpad=0, vpad=0, block_reduce=1, chroma=0)
+mvbw, mvfw = core.rmv.RIFEMV(clip, model_path=..., gpu_id=default_gpu, gpu_thread=2, shared_flow_inflight=None, shared_luma_cache=True, shared_packed_cache=True, packed_cache_mib=256, flow_scale=1.0, res_scale=1.0, cpu_flow_resize=None, gpu_mode=0, perf_stats=False, blksize_x=16, blksize_y=None, overlap_x=None, overlap_y=None, pel=1, delta=1, bits=8, abs_sad_clip_range=0, render_sad_mask=True, sad_stats=False, motion_stats=False, matrix_in_s="709", range_in_s="full", hpad=0, vpad=0, block_reduce=1, chroma=0, ensemble=False)
 ```
 
 ### Return value

@@ -4,7 +4,7 @@ static const char rife_mv_full_comp_data[] = R"glsl(#version 450
 #extension GL_EXT_shader_16bit_storage: require
 #endif
 
-layout (binding = 0) readonly buffer flow_blob { sfpvec4 flow_blob_data[]; };
+layout (binding = 0) readonly buffer flow_blob { vec4 flow_blob_data[]; };
 layout (binding = 1) readonly buffer current_blob { float current_blob_data[]; };
 layout (binding = 2) readonly buffer reference_blob { float reference_blob_data[]; };
 layout (binding = 3) writeonly buffer vector_blob { uvec4 vector_blob_data[]; };
@@ -102,16 +102,31 @@ return load_flow(sample_x, sample_y);
 }
 
 vec4 sum = vec4(0.f);
+int backward_count = 0;
+int forward_count = 0;
 for (int y = 0; y < p.internal_block_size_y; y++)
 {
 for (int x = 0; x < p.internal_block_size_x; x++)
 {
-sum += load_flow(block_x + x, block_y + y);
+vec4 value = load_flow(block_x + x, block_y + y);
+if (!any(isnan(value.xy)) && !any(isinf(value.xy)))
+{
+sum.xy += value.xy;
+backward_count++;
+}
+if (!any(isnan(value.zw)) && !any(isinf(value.zw)))
+{
+sum.zw += value.zw;
+forward_count++;
+}
 }
 }
 
 float sample_count = float(p.internal_block_size_x * p.internal_block_size_y);
-return sum / sample_count;
+float invalid = uintBitsToFloat(0x7fc00000u);
+return vec4(
+float(backward_count) * 2.f >= sample_count ? sum.xy / float(backward_count) : vec2(invalid),
+float(forward_count) * 2.f >= sample_count ? sum.zw / float(forward_count) : vec2(invalid));
 }
 
 int clamp_mv_component(int value, int block_coord, int block_size, int size, int padding)
@@ -133,7 +148,7 @@ vec3 rgb = load_reference_rgb(x, y);
 return rgb.r * 0.2126f + rgb.g * 0.7152f + rgb.b * 0.0722f;
 }
 
-uint compute_sad(int pixel_dx, int pixel_dy, int block_x, int block_y)
+uint compute_sad(int pixel_dx, int pixel_dy, int block_x, int block_y, bool swap_images)
 {
 uint sad = 0;
 int current_x0 = block_x;
@@ -155,8 +170,8 @@ for (int y = 0; y < p.block_size_y; y++)
 {
 for (int x = 0; x < p.block_size_x; x++)
 {
-vec3 current_rgb = load_current_rgb(current_x0 + x, current_y0 + y);
-vec3 reference_rgb = load_reference_rgb(reference_x0 + x, reference_y0 + y);
+vec3 current_rgb = swap_images ? load_reference_rgb(current_x0 + x, current_y0 + y) : load_current_rgb(current_x0 + x, current_y0 + y);
+vec3 reference_rgb = swap_images ? load_current_rgb(reference_x0 + x, reference_y0 + y) : load_reference_rgb(reference_x0 + x, reference_y0 + y);
 vec3 diff = abs(current_rgb - reference_rgb);
 sad += round_positive((diff.r + diff.g + diff.b) * p.max_sample);
 }
@@ -168,8 +183,8 @@ for (int y = 0; y < p.block_size_y; y++)
 {
 for (int x = 0; x < p.block_size_x; x++)
 {
-float current_luma = load_current_luma(current_x0 + x, current_y0 + y);
-float reference_luma = load_reference_luma(reference_x0 + x, reference_y0 + y);
+float current_luma = swap_images ? load_reference_luma(current_x0 + x, current_y0 + y) : load_current_luma(current_x0 + x, current_y0 + y);
+float reference_luma = swap_images ? load_current_luma(reference_x0 + x, reference_y0 + y) : load_reference_luma(reference_x0 + x, reference_y0 + y);
 sad += round_positive(abs(current_luma - reference_luma) * p.max_sample);
 }
 }
@@ -187,15 +202,15 @@ int current_x = clampi(block_x + x, p.image_w);
 int reference_x = clampi(current_x + pixel_dx, p.image_w);
 if (p.use_chroma != 0)
 {
-vec3 current_rgb = load_current_rgb(current_x, current_y);
-vec3 reference_rgb = load_reference_rgb(reference_x, reference_y);
+vec3 current_rgb = swap_images ? load_reference_rgb(current_x, current_y) : load_current_rgb(current_x, current_y);
+vec3 reference_rgb = swap_images ? load_current_rgb(reference_x, reference_y) : load_reference_rgb(reference_x, reference_y);
 vec3 diff = abs(current_rgb - reference_rgb);
 sad += round_positive((diff.r + diff.g + diff.b) * p.max_sample);
 }
 else
 {
-float current_luma = load_current_luma(current_x, current_y);
-float reference_luma = load_reference_luma(reference_x, reference_y);
+float current_luma = swap_images ? load_reference_luma(current_x, current_y) : load_current_luma(current_x, current_y);
+float reference_luma = swap_images ? load_current_luma(reference_x, reference_y) : load_reference_luma(reference_x, reference_y);
 sad += round_positive(abs(current_luma - reference_luma) * p.max_sample);
 }
 }
@@ -204,15 +219,21 @@ sad += round_positive(abs(current_luma - reference_luma) * p.max_sample);
 return sad;
 }
 
-uvec4 make_vector(float flow_x, float flow_y, int block_x, int block_y)
+uvec4 make_vector(float flow_x, float flow_y, int block_x, int block_y, bool swap_images)
 {
-int x = round_away(-2.f * flow_x * p.motion_scale_x * float(p.pel));
-int y = round_away(-2.f * flow_y * p.motion_scale_y * float(p.pel));
+if (isnan(flow_x) || isinf(flow_x) || isnan(flow_y) || isinf(flow_y))
+{
+uint invalid_sad = uint(p.block_size_x * p.block_size_y) * (uint(p.max_sample) + 1u) * (p.use_chroma != 0 ? 3u : 1u);
+return uvec4(0u, 0u, invalid_sad, 0u);
+}
+
+int x = round_away(flow_x * p.motion_scale_x * float(p.pel));
+int y = round_away(flow_y * p.motion_scale_y * float(p.pel));
 x = clamp_mv_component(x, block_x, p.block_size_x, p.image_w, p.pad_x);
 y = clamp_mv_component(y, block_y, p.block_size_y, p.image_h, p.pad_y);
 int pixel_dx = round_away(float(x) / float(p.pel));
 int pixel_dy = round_away(float(y) / float(p.pel));
-uint sad = compute_sad(pixel_dx, pixel_dy, block_x, block_y);
+uint sad = compute_sad(pixel_dx, pixel_dy, block_x, block_y, swap_images);
 return uvec4(uint(x), uint(y), sad, 0u);
 }
 
@@ -231,7 +252,7 @@ int internal_block_x = bx * p.internal_step_x - p.internal_pad_x;
 int internal_block_y = by * p.internal_step_y - p.internal_pad_y;
 vec4 reduced = reduce_flow_block(internal_block_x, internal_block_y);
 
-vector_blob_data[block_index] = make_vector(reduced.x, reduced.y, block_x, block_y);
-vector_blob_data[block_count + block_index] = make_vector(reduced.z, reduced.w, block_x, block_y);
+vector_blob_data[block_index] = make_vector(reduced.x, reduced.y, block_x, block_y, false);
+vector_blob_data[block_count + block_index] = make_vector(reduced.z, reduced.w, block_x, block_y, true);
 }
 )glsl";

@@ -24,6 +24,7 @@ struct FlowPerfBreakdown final {
     int64_t preprocRecordNs{};
     int64_t inferenceRecordNs{};
     int64_t outputRecordNs{};
+    int64_t flowRegridRecordNs{};
     int64_t flowReduceRecordNs{};
     int64_t flowVectorRecordNs{};
     int64_t readbackRecordNs{};
@@ -91,7 +92,7 @@ class RIFE
 public:
     RIFE(int gpuid, float flow_scale = 1.f, int num_threads = 1, bool rife_v2 = false, bool rife_v4 = false,
          int padding = 32, FlowResizeMode flow_resize_mode = FlowResizeMode::Auto, bool disable_vulkan_fp16 = false,
-         bool enable_gpu_mv_full = false);
+         bool enable_gpu_mv_full = false, bool ensemble = false);
     ~RIFE();
 
 #if _WIN32
@@ -136,6 +137,8 @@ private:
     ncnn::Net flownet;
     ncnn::Pipeline* rife_preproc;
     ncnn::Pipeline* rife_v4_timestep;
+    ncnn::Pipeline* rife_v4_ensemble;
+    ncnn::Pipeline* rife_endpoint_regrid;
     ncnn::Pipeline* rife_mv_reduce;
     ncnn::Pipeline* rife_mv_full;
     ncnn::Layer* rife_flow_scale_image;
@@ -153,6 +156,7 @@ private:
     bool rife_v4;
     bool disable_vulkan_fp16;
     bool enable_gpu_mv_full;
+    bool ensemble;
     int padding;
     std::string rife_v4_flow_blob_name;
 };

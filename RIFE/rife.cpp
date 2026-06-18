@@ -9,12 +9,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 #include "allocator.h"
 #include "benchmark.h"
 
 #include "rife_preproc.comp.hex.h"
 #include "rife_v4_timestep.comp.hex.h"
+#include "rife_v4_ensemble.comp.hex.h"
+#include "rife_endpoint_regrid.comp.hex.h"
 #include "rife_mv_reduce.comp.hex.h"
 #include "rife_mv_full.comp.hex.h"
 
@@ -23,12 +26,14 @@
 DEFINE_LAYER_CREATOR(Warp)
 
 RIFE::RIFE(int gpuid, float _flow_scale, int _num_threads, bool _rife_v2, bool _rife_v4, int _padding,
-           FlowResizeMode _flow_resize_mode, bool _disable_vulkan_fp16, bool _enable_gpu_mv_full)
+           FlowResizeMode _flow_resize_mode, bool _disable_vulkan_fp16, bool _enable_gpu_mv_full, bool _ensemble)
 {
     vkdev = gpuid == -1 ? 0 : ncnn::get_gpu_device(gpuid);
 
     rife_preproc = 0;
     rife_v4_timestep = 0;
+    rife_v4_ensemble = 0;
+    rife_endpoint_regrid = 0;
     rife_mv_reduce = 0;
     rife_mv_full = 0;
     rife_flow_scale_image = 0;
@@ -46,6 +51,7 @@ RIFE::RIFE(int gpuid, float _flow_scale, int _num_threads, bool _rife_v2, bool _
     rife_v4 = _rife_v4;
     disable_vulkan_fp16 = _disable_vulkan_fp16;
     enable_gpu_mv_full = _enable_gpu_mv_full;
+    ensemble = _ensemble;
     padding = _padding;
     rife_v4_flow_blob_name.clear();
 }
@@ -54,6 +60,8 @@ RIFE::~RIFE()
 {
     delete rife_preproc;
     delete rife_v4_timestep;
+    delete rife_v4_ensemble;
+    delete rife_endpoint_regrid;
     delete rife_mv_reduce;
     delete rife_mv_full;
 
@@ -89,46 +97,51 @@ RIFE::~RIFE()
 }
 
 #if _WIN32
-static void load_param_model(ncnn::Net& net, const std::wstring& modeldir, const wchar_t* name)
+static int load_param_model(ncnn::Net& net, const std::wstring& modeldir, const wchar_t* name)
 {
-    wchar_t parampath[256];
-    wchar_t modelpath[256];
-    swprintf(parampath, 256, L"%s/%s.param", modeldir.c_str(), name);
-    swprintf(modelpath, 256, L"%s/%s.bin", modeldir.c_str(), name);
+    const auto modelDirectory = std::filesystem::path(modeldir);
+    const auto parampath = modelDirectory / (std::wstring(name) + L".param");
+    const auto modelpath = modelDirectory / (std::wstring(name) + L".bin");
 
     {
-        FILE* fp = _wfopen(parampath, L"rb");
-        if (!fp)
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, parampath.c_str(), L"rb") != 0 || !fp)
         {
-            fwprintf(stderr, L"_wfopen %ls failed\n", parampath);
+            fwprintf(stderr, L"_wfopen %ls failed\n", parampath.c_str());
+            return -1;
         }
 
-        net.load_param(fp);
-
+        const auto status = net.load_param(fp);
         fclose(fp);
+        if (status != 0)
+            return status;
     }
     {
-        FILE* fp = _wfopen(modelpath, L"rb");
-        if (!fp)
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, modelpath.c_str(), L"rb") != 0 || !fp)
         {
-            fwprintf(stderr, L"_wfopen %ls failed\n", modelpath);
+            fwprintf(stderr, L"_wfopen %ls failed\n", modelpath.c_str());
+            return -1;
         }
 
-        net.load_model(fp);
-
+        const auto status = net.load_model(fp);
         fclose(fp);
+        if (status != 0)
+            return status;
     }
+    return 0;
 }
 #else
-static void load_param_model(ncnn::Net& net, const std::string& modeldir, const char* name)
+static int load_param_model(ncnn::Net& net, const std::string& modeldir, const char* name)
 {
-    char parampath[256];
-    char modelpath[256];
-    sprintf(parampath, "%s/%s.param", modeldir.c_str(), name);
-    sprintf(modelpath, "%s/%s.bin", modeldir.c_str(), name);
+    const auto modelDirectory = std::filesystem::path(modeldir);
+    const auto parampath = modelDirectory / (std::string(name) + ".param");
+    const auto modelpath = modelDirectory / (std::string(name) + ".bin");
 
-    net.load_param(parampath);
-    net.load_model(modelpath);
+    const auto paramStatus = net.load_param(parampath.string().c_str());
+    if (paramStatus != 0)
+        return paramStatus;
+    return net.load_model(modelpath.string().c_str());
 }
 #endif
 
@@ -288,9 +301,11 @@ int RIFE::load(const std::string& modeldir)
     flownet.register_custom_layer("rife.Warp", Warp_layer_creator);
 
 #if _WIN32
-    load_param_model(flownet, modeldir, L"flownet");
+    if (load_param_model(flownet, modeldir, L"flownet") != 0)
+        return -1;
 #else
-    load_param_model(flownet, modeldir, "flownet");
+    if (load_param_model(flownet, modeldir, "flownet") != 0)
+        return -1;
 #endif
 
     if (rife_v4)
@@ -312,12 +327,17 @@ int RIFE::load(const std::string& modeldir)
             {
                 ncnn::MutexLockGuard guard(lock);
                 if (spirv.empty())
+                {
                     compile_spirv_module(rife_preproc_comp_data, static_cast<int>(sizeof(rife_preproc_comp_data) - 1), opt, spirv);
+                    if (spirv.empty())
+                        return -1;
+                }
             }
 
             rife_preproc = new ncnn::Pipeline(vkdev);
             rife_preproc->set_optimal_local_size_xyz(8, 8, 3);
-            rife_preproc->create(spirv.data(), spirv.size() * 4, specializations);
+            if (rife_preproc->create(spirv.data(), spirv.size() * 4, specializations) != 0)
+                return -1;
         }
 
         {
@@ -326,13 +346,38 @@ int RIFE::load(const std::string& modeldir)
             {
                 ncnn::MutexLockGuard guard(lock);
                 if (spirv.empty())
+                {
+                    compile_spirv_module(rife_endpoint_regrid_comp_data, static_cast<int>(sizeof(rife_endpoint_regrid_comp_data) - 1), opt, spirv);
+                    if (spirv.empty())
+                        return -1;
+                }
+            }
+
+            rife_endpoint_regrid = new ncnn::Pipeline(vkdev);
+            rife_endpoint_regrid->set_optimal_local_size_xyz(8, 8, 1);
+            std::vector<ncnn::vk_specialization_type> endpointSpecializations;
+            if (rife_endpoint_regrid->create(spirv.data(), spirv.size() * 4, endpointSpecializations) != 0)
+                return -1;
+        }
+
+        {
+            std::vector<uint32_t> spirv;
+            static ncnn::Mutex lock;
+            {
+                ncnn::MutexLockGuard guard(lock);
+                if (spirv.empty())
+                {
                     compile_spirv_module(rife_mv_reduce_comp_data, static_cast<int>(sizeof(rife_mv_reduce_comp_data) - 1), opt, spirv);
+                    if (spirv.empty())
+                        return -1;
+                }
             }
 
             rife_mv_reduce = new ncnn::Pipeline(vkdev);
             rife_mv_reduce->set_optimal_local_size_xyz(64, 1, 1);
             std::vector<ncnn::vk_specialization_type> reduceSpecializations;
-            rife_mv_reduce->create(spirv.data(), spirv.size() * 4, reduceSpecializations);
+            if (rife_mv_reduce->create(spirv.data(), spirv.size() * 4, reduceSpecializations) != 0)
+                return -1;
         }
 
         if (enable_gpu_mv_full)
@@ -342,13 +387,18 @@ int RIFE::load(const std::string& modeldir)
             {
                 ncnn::MutexLockGuard guard(lock);
                 if (spirv.empty())
+                {
                     compile_spirv_module(rife_mv_full_comp_data, static_cast<int>(sizeof(rife_mv_full_comp_data) - 1), opt, spirv);
+                    if (spirv.empty())
+                        return -1;
+                }
             }
 
             rife_mv_full = new ncnn::Pipeline(vkdev);
             rife_mv_full->set_optimal_local_size_xyz(64, 1, 1);
             std::vector<ncnn::vk_specialization_type> fullSpecializations;
-            rife_mv_full->create(spirv.data(), spirv.size() * 4, fullSpecializations);
+            if (rife_mv_full->create(spirv.data(), spirv.size() * 4, fullSpecializations) != 0)
+                return -1;
         }
 
     }
@@ -447,7 +497,8 @@ int RIFE::load(const std::string& modeldir)
                 ncnn::MutexLockGuard guard(lock);
                 if (spirv.empty())
                 {
-                    compile_spirv_module(rife_v4_timestep_comp_data, sizeof(rife_v4_timestep_comp_data), opt, spirv);
+                    if (compile_spirv_module(rife_v4_timestep_comp_data, sizeof(rife_v4_timestep_comp_data), opt, spirv) != 0)
+                        return -1;
                 }
             }
 
@@ -455,7 +506,27 @@ int RIFE::load(const std::string& modeldir)
 
             rife_v4_timestep = new ncnn::Pipeline(vkdev);
             rife_v4_timestep->set_optimal_local_size_xyz(8, 8, 1);
-            rife_v4_timestep->create(spirv.data(), spirv.size() * 4, specializations);
+            if (rife_v4_timestep->create(spirv.data(), spirv.size() * 4, specializations) != 0)
+                return -1;
+        }
+
+        {
+            std::vector<uint32_t> spirv;
+            static ncnn::Mutex lock;
+            {
+                ncnn::MutexLockGuard guard(lock);
+                if (spirv.empty())
+                {
+                    if (compile_spirv_module(rife_v4_ensemble_comp_data, static_cast<int>(sizeof(rife_v4_ensemble_comp_data) - 1), opt, spirv) != 0)
+                        return -1;
+                }
+            }
+
+            std::vector<ncnn::vk_specialization_type> specializations;
+            rife_v4_ensemble = new ncnn::Pipeline(vkdev);
+            rife_v4_ensemble->set_optimal_local_size_xyz(8, 8, 1);
+            if (rife_v4_ensemble->create(spirv.data(), spirv.size() * 4, specializations) != 0)
+                return -1;
         }
     }
 
@@ -842,13 +913,21 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
 
     ncnn::VkAllocator* blob_vkallocator = vkdev->acquire_blob_allocator();
     ncnn::VkAllocator* staging_vkallocator = vkdev->acquire_staging_allocator();
-    const auto finish = [&](const int status) {
-        const auto cleanup_start_ns = collect_perf ? monotonic_now_ns() : 0;
-        vkdev->reclaim_blob_allocator(blob_vkallocator);
-        vkdev->reclaim_staging_allocator(staging_vkallocator);
-        if (collect_perf)
-            perf->cleanupNs += monotonic_now_ns() - cleanup_start_ns;
+    struct AllocatorGuard final {
+        ncnn::VulkanDevice* device;
+        ncnn::VkAllocator* blob;
+        ncnn::VkAllocator* staging;
+        FlowPerfBreakdown* perf;
 
+        ~AllocatorGuard() {
+            const auto cleanup_start_ns = perf ? monotonic_now_ns() : 0;
+            device->reclaim_blob_allocator(blob);
+            device->reclaim_staging_allocator(staging);
+            if (perf)
+                perf->cleanupNs += monotonic_now_ns() - cleanup_start_ns;
+        }
+    } allocator_guard{ vkdev, blob_vkallocator, staging_vkallocator, perf };
+    const auto finish = [](const int status) {
         return status;
     };
 
@@ -941,10 +1020,10 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         std::vector<ncnn::vk_constant_type> constants(6);
         constants[0].i = in0_gpu.w;
         constants[1].i = in0_gpu.h;
-        constants[2].i = in0_gpu.cstep;
+        constants[2].i = static_cast<int>(in0_gpu.cstep);
         constants[3].i = in0_gpu_padded.w;
         constants[4].i = in0_gpu_padded.h;
-        constants[5].i = in0_gpu_padded.cstep;
+        constants[5].i = static_cast<int>(in0_gpu_padded.cstep);
 
         cmd.record_pipeline(rife_preproc, bindings, constants, in0_gpu_padded);
     }
@@ -958,10 +1037,10 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         std::vector<ncnn::vk_constant_type> constants(6);
         constants[0].i = in1_gpu.w;
         constants[1].i = in1_gpu.h;
-        constants[2].i = in1_gpu.cstep;
+        constants[2].i = static_cast<int>(in1_gpu.cstep);
         constants[3].i = in1_gpu_padded.w;
         constants[4].i = in1_gpu_padded.h;
-        constants[5].i = in1_gpu_padded.cstep;
+        constants[5].i = static_cast<int>(in1_gpu_padded.cstep);
 
         cmd.record_pipeline(rife_preproc, bindings, constants, in1_gpu_padded);
     }
@@ -971,15 +1050,28 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
     ncnn::VkMat flow;
     {
         const auto inference_record_start_ns = collect_perf ? monotonic_now_ns() : 0;
-        ncnn::Extractor ex = flownet.create_extractor();
-        ex.set_blob_vkallocator(blob_vkallocator);
-        ex.set_workspace_vkallocator(blob_vkallocator);
-        ex.set_staging_vkallocator(staging_vkallocator);
 
         if (rife_v4)
         {
+            ncnn::VkMat v4_in0 = in0_gpu_padded;
+            ncnn::VkMat v4_in1 = in1_gpu_padded;
+            if (use_flow_scale)
+            {
+                ncnn::VkMat scaled_in0;
+                ncnn::VkMat scaled_in1;
+                if (rife_flow_scale_image->forward(in0_gpu_padded, scaled_in0, cmd, opt) != 0 ||
+                    rife_flow_scale_image->forward(in1_gpu_padded, scaled_in1, cmd, opt) != 0)
+                {
+                    if (collect_perf)
+                        perf->inferenceRecordNs += monotonic_now_ns() - inference_record_start_ns;
+                    return finish(-1);
+                }
+                v4_in0 = scaled_in0;
+                v4_in1 = scaled_in1;
+            }
+
             ncnn::VkMat timestep_gpu_padded;
-            timestep_gpu_padded.create(w_padded, h_padded, 1, in_out_tile_elemsize, 1, blob_vkallocator);
+            timestep_gpu_padded.create(v4_in0.w, v4_in0.h, 1, in_out_tile_elemsize, 1, blob_vkallocator);
 
             std::vector<ncnn::VkMat> bindings(1);
             bindings[0] = timestep_gpu_padded;
@@ -987,24 +1079,78 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
             std::vector<ncnn::vk_constant_type> constants(4);
             constants[0].i = timestep_gpu_padded.w;
             constants[1].i = timestep_gpu_padded.h;
-            constants[2].i = timestep_gpu_padded.cstep;
+            constants[2].i = static_cast<int>(timestep_gpu_padded.cstep);
             constants[3].f = 0.5f;
 
             cmd.record_pipeline(rife_v4_timestep, bindings, constants, timestep_gpu_padded);
 
-            ex.input("in0", in0_gpu_padded);
-            ex.input("in1", in1_gpu_padded);
-            ex.input("in2", timestep_gpu_padded);
+            const auto extract_flow = [&](const ncnn::VkMat& first, const ncnn::VkMat& second, ncnn::VkMat& output) {
+                ncnn::Extractor ex = flownet.create_extractor();
+                ex.set_blob_vkallocator(blob_vkallocator);
+                ex.set_workspace_vkallocator(blob_vkallocator);
+                ex.set_staging_vkallocator(staging_vkallocator);
+                ex.input("in0", first);
+                ex.input("in1", second);
+                ex.input("in2", timestep_gpu_padded);
+                return extract_v4_flow_blob(ex, cmd, output, rife_v4_flow_blob_name);
+            };
 
-            if (!extract_v4_flow_blob(ex, cmd, flow, rife_v4_flow_blob_name))
+            const auto expected_flow_elemsize = in_out_tile_elemsize * 4;
+            if (!extract_flow(v4_in0, v4_in1, flow) || flow.elempack != 4 || flow.c != 1 ||
+                flow.elemsize != expected_flow_elemsize)
             {
                 if (collect_perf)
                     perf->inferenceRecordNs += monotonic_now_ns() - inference_record_start_ns;
                 return finish(-1);
             }
+
+            if (ensemble)
+            {
+                ncnn::VkMat reverse_flow;
+                if (!rife_v4_ensemble || !extract_flow(v4_in1, v4_in0, reverse_flow) ||
+                    reverse_flow.w != flow.w || reverse_flow.h != flow.h || reverse_flow.c != flow.c ||
+                    reverse_flow.elempack != 4 || reverse_flow.elemsize != expected_flow_elemsize)
+                {
+                    if (collect_perf)
+                        perf->inferenceRecordNs += monotonic_now_ns() - inference_record_start_ns;
+                    return finish(-1);
+                }
+
+                std::vector<ncnn::VkMat> ensemble_bindings(2);
+                ensemble_bindings[0] = flow;
+                ensemble_bindings[1] = reverse_flow;
+
+                std::vector<ncnn::vk_constant_type> ensemble_constants(2);
+                ensemble_constants[0].i = flow.w;
+                ensemble_constants[1].i = flow.h;
+
+                ncnn::VkMat dispatcher;
+                dispatcher.w = flow.w;
+                dispatcher.h = flow.h;
+                dispatcher.c = 1;
+                cmd.record_pipeline(rife_v4_ensemble, ensemble_bindings, ensemble_constants, dispatcher);
+            }
+
+            if (use_flow_scale)
+            {
+                ncnn::VkMat resized_flow;
+                ncnn::VkMat scaled_flow;
+                if (rife_flow_resize_flow->forward(flow, resized_flow, cmd, opt) != 0 ||
+                    rife_flow_scale_vectors->forward(resized_flow, scaled_flow, cmd, opt) != 0)
+                {
+                    if (collect_perf)
+                        perf->inferenceRecordNs += monotonic_now_ns() - inference_record_start_ns;
+                    return finish(-1);
+                }
+                flow = scaled_flow;
+            }
         }
         else if (use_flow_scale)
         {
+            ncnn::Extractor ex = flownet.create_extractor();
+            ex.set_blob_vkallocator(blob_vkallocator);
+            ex.set_workspace_vkallocator(blob_vkallocator);
+            ex.set_staging_vkallocator(staging_vkallocator);
             ncnn::VkMat in0_gpu_padded_downscaled;
             ncnn::VkMat in1_gpu_padded_downscaled;
             rife_flow_scale_image->forward(in0_gpu_padded, in0_gpu_padded_downscaled, cmd, opt);
@@ -1022,6 +1168,10 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         }
         else
         {
+            ncnn::Extractor ex = flownet.create_extractor();
+            ex.set_blob_vkallocator(blob_vkallocator);
+            ex.set_workspace_vkallocator(blob_vkallocator);
+            ex.set_staging_vkallocator(staging_vkallocator);
             ex.input("input0", in0_gpu_padded);
             ex.input("input1", in1_gpu_padded);
             ex.extract("flow", flow, cmd);
@@ -1056,6 +1206,37 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
 
     if (!used_gpu_resize && require_gpu_resize)
         return finish(-1);
+
+    if (!rife_endpoint_regrid || flow_readback_source.w < w || flow_readback_source.h < h ||
+        flow_readback_source.elempack != 4)
+        return finish(-1);
+
+    const auto regrid_record_start_ns = collect_perf ? monotonic_now_ns() : 0;
+    ncnn::VkMat endpoint_flow_gpu;
+    endpoint_flow_gpu.create(w, h, 1, sizeof(float) * 4, 4, blob_vkallocator);
+    if (endpoint_flow_gpu.empty())
+        return finish(-1);
+
+    {
+        std::vector<ncnn::VkMat> bindings(2);
+        bindings[0] = flow_readback_source;
+        bindings[1] = endpoint_flow_gpu;
+
+        std::vector<ncnn::vk_constant_type> constants(8);
+        constants[0].i = flow_readback_source.w;
+        constants[1].i = w;
+        constants[2].i = h;
+        constants[3].i = 6;
+        constants[4].f = 0.35f;
+        constants[5].f = 0.05f;
+        constants[6].f = 16.0f;
+        constants[7].f = 0.5f;
+
+        cmd.record_pipeline(rife_endpoint_regrid, bindings, constants, endpoint_flow_gpu);
+    }
+    flow_readback_source = endpoint_flow_gpu;
+    if (collect_perf)
+        perf->flowRegridRecordNs += monotonic_now_ns() - regrid_record_start_ns;
 
     const auto reduced_output = reduce_config != nullptr;
     const auto vector_output = vector_config != nullptr;

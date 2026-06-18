@@ -4,7 +4,7 @@ static const char rife_mv_reduce_comp_data[] = R"glsl(#version 450
 #extension GL_EXT_shader_16bit_storage: require
 #endif
 
-layout (binding = 0) readonly buffer flow_blob { sfpvec4 flow_blob_data[]; };
+layout (binding = 0) readonly buffer flow_blob { vec4 flow_blob_data[]; };
 layout (binding = 1) writeonly buffer reduced_blob { vec4 reduced_blob_data[]; };
 
 layout (push_constant) uniform parameter
@@ -37,6 +37,11 @@ int sy = clampi(y, p.flow_h);
 return vec4(buffer_ld4(flow_blob_data, sy * p.physical_w + sx));
 }
 
+bool finite2(vec2 value)
+{
+return !any(isnan(value)) && !any(isinf(value));
+}
+
 void main()
 {
 int block_index = int(gl_GlobalInvocationID.x);
@@ -58,15 +63,30 @@ return;
 }
 
 vec4 sum = vec4(0.f);
+int backward_count = 0;
+int forward_count = 0;
 for (int y = 0; y < p.block_size_y; y++)
 {
 for (int x = 0; x < p.block_size_x; x++)
 {
-sum += load_flow(block_x + x, block_y + y);
+vec4 value = load_flow(block_x + x, block_y + y);
+if (finite2(value.xy))
+{
+sum.xy += value.xy;
+backward_count++;
+}
+if (finite2(value.zw))
+{
+sum.zw += value.zw;
+forward_count++;
+}
 }
 }
 
 float sample_count = float(p.block_size_x * p.block_size_y);
-reduced_blob_data[block_index] = sum / sample_count;
+float invalid = uintBitsToFloat(0x7fc00000u);
+reduced_blob_data[block_index] = vec4(
+float(backward_count) * 2.f >= sample_count ? sum.xy / float(backward_count) : vec2(invalid),
+float(forward_count) * 2.f >= sample_count ? sum.zw / float(forward_count) : vec2(invalid));
 }
 )glsl";
